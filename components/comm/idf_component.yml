@@ -1,0 +1,3 @@
+dependencies:
+  espp/wifi: '*'
+  espp/logger: '*'
