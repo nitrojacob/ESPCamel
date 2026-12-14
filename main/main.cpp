@@ -14,13 +14,8 @@
 #endif
 
 #include "logger.hpp"
-#include "task.hpp"
 #include "wifi_sta.hpp"
 
-#include "rtsp_client.hpp"
-#include "rtsp_server.hpp"
-
-#include "esp_camera.h"
 #include "camera.hpp"
 
 #include "motion.hpp"

@@ -1,0 +1,5 @@
+dependencies:
+  espressif/esp32-camera:
+    version: '*'
+  espp/rtsp: '*'
+  espp/logger: '*'
