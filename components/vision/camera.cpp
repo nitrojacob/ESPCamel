@@ -1,4 +1,5 @@
 #include "esp_camera.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "logger.hpp"
 #include "rtsp_server.hpp"
@@ -44,7 +45,7 @@ static camera_config_t camera_config = {
     .grab_mode = CAMERA_GRAB_WHEN_EMPTY,
 };
 
-esp_err_t init_camera(void)
+static esp_err_t init_camera_impl(void)
 {
     //initialize the camera
     esp_err_t err = esp_camera_init(&camera_config);
@@ -53,7 +54,7 @@ esp_err_t init_camera(void)
         ESP_LOGE(TAG, "Camera Init Failed");
         return err;
     }
-        sensor_t *s = esp_camera_sensor_get();
+    sensor_t *s = esp_camera_sensor_get();
     if (s == nullptr) {
       ESP_LOGW(TAG, "Could not get camera sensor handle");
     } else {
@@ -67,6 +68,40 @@ esp_err_t init_camera(void)
     }
 
     return ESP_OK;
+}
+
+struct CameraInitCtx {
+    TaskHandle_t waiter;
+    esp_err_t result;
+};
+
+static void camera_init_task(void *arg) {
+    auto *ctx = static_cast<CameraInitCtx *>(arg);
+    ctx->result = init_camera_impl();
+    xTaskNotifyGive(ctx->waiter);
+    vTaskDelete(nullptr);
+}
+
+esp_err_t init_camera(void)
+{
+    if (xPortGetCoreID() == 1) {
+        return init_camera_impl();
+    }
+    CameraInitCtx ctx{.waiter = xTaskGetCurrentTaskHandle(), .result = ESP_FAIL};
+    BaseType_t res = xTaskCreatePinnedToCore(
+        camera_init_task,
+        "cam_init",
+        4096,
+        &ctx,
+        tskIDLE_PRIORITY + 2,
+        nullptr,
+        1);
+    if (res != pdPASS) {
+        ESP_LOGE(TAG, "Failed to create Core 1 camera init task");
+        return ESP_FAIL;
+    }
+    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+    return ctx.result;
 }
 #endif
 
@@ -92,6 +127,10 @@ static void camera_task(void *arg) {
             .log_level = espp::Logger::Verbosity::WARN,
     });
     rtsp_server.start();
+    logger.info("Heap free: internal={} B (largest={} B), psram={} B",
+                heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+                heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 
     // send one initial frame to ensure pipeline works
     camera_fb_t *pic = esp_camera_fb_get();
@@ -107,18 +146,35 @@ static void camera_task(void *arg) {
     }
 
     // main streaming loop
+    size_t last_frame_bytes = 0;
     for (;;) {
+        if (!rtsp_server.has_active_sessions()) {
+            vTaskDelay(pdMS_TO_TICKS(100));
+            continue;
+        }
+        auto cooldown = rtsp_server.get_capture_cooldown();
+        if (cooldown.count() > 0) {
+            logger.warn("RTSP cooldown {} ms (last_frame={} B, internal={} B, largest={} B)",
+                        cooldown.count(),
+                        last_frame_bytes,
+                        heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+            vTaskDelay(pdMS_TO_TICKS(cooldown.count()));
+            continue;
+        }
         camera_fb_t *pic = esp_camera_fb_get();
         if (!pic) {
             logger.warn("esp_camera_fb_get returned null");
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
+        last_frame_bytes = pic->len;
         std::span<const uint8_t> frame_data(reinterpret_cast<const uint8_t *>(pic->buf), pic->len);
-        espp::JpegFrame jpeg_frame(frame_data);
+        rtsp_server.send_frame(frame_data);
         esp_camera_fb_return(pic);
-        rtsp_server.send_frame(jpeg_frame);
-        vTaskDelay(pdMS_TO_TICKS(100));
+        auto period_ms = std::max<int>(
+            100, static_cast<int>(rtsp_server.get_recommended_capture_period().count()));
+        vTaskDelay(pdMS_TO_TICKS(period_ms));
     }
 
     vTaskDelete(nullptr);

@@ -1,12 +1,14 @@
 idf_component_register(
   SRCS
     ota_update.cpp
+    wifi_ap_prov.cpp
     wifi_conn.cpp
   INCLUDE_DIRS
     .
   PRIV_REQUIRES
     nvs_flash
     esp_wifi
+    esp_http_server
     esp_http_client
     esp_https_ota
     esp_driver_gpio

@@ -6,22 +6,18 @@ menu "ROVER Configuration"
         help
             The port number of the RTSP server.
 
-    config ESP_WIFI_SSID
-        string "WiFi SSID"
-        default "myssid"
+    config WIFI_PROVISION_AP_SSID
+        string "Provisioning SoftAP SSID"
+        default "ESPCamel-Setup"
         help
-            SSID (network name) for the example to connect to.
-
-    config ESP_WIFI_PASSWORD
-        string "WiFi Password"
-        default "mypassword"
-        help
-            WiFi password (WPA or WPA2) for the example to use.
+            SSID broadcast by the fallback SoftAP web provisioning portal when
+            no WiFi credentials are stored in NVS or STA connection fails.
 
     config ESP_MAXIMUM_RETRY
         int "Maximum retry"
         default 5
         help
-            Set the Maximum retry to avoid station reconnecting to the AP unlimited when the AP is really inexistent.
+            Maximum number of STA connection retries before falling back to
+            SoftAP web provisioning.
 
 endmenu

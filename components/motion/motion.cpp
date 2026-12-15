@@ -259,7 +259,7 @@ void start_motion_listener(UBaseType_t priority, uint32_t stack_size) {
       nullptr,
       priority,
       nullptr,
-      tskNO_AFFINITY);
+      1);
   if (res != pdPASS) {
     espp::Logger logger({.tag = TAG, .level = espp::Logger::Verbosity::ERROR});
     logger.error("Failed to create motion task (xTaskCreatePinnedToCore returned {} )", (int)res);
