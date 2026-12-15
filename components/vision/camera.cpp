@@ -1,3 +1,5 @@
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "esp_camera.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -6,7 +8,12 @@
 #include "jpeg_frame.hpp"
 #include <string>
 
+#include "sdkconfig.h"
 #include "cam_board.hpp"
+#if CONFIG_CAMERA_DUMMY_TEST_FRAME
+#include "dummy_frame.hpp"
+#include <cstring>
+#endif
 
 static const char *TAG = "rover:camera";
 
@@ -105,15 +112,30 @@ esp_err_t init_camera(void)
 }
 #endif
 
+static bool raise_task_priority(const char *task_name, UBaseType_t target_priority,
+                                espp::Logger &logger) {
+    TaskHandle_t handle = xTaskGetHandle(task_name);
+    if (!handle) {
+        return false;
+    }
+    UBaseType_t current = uxTaskPriorityGet(handle);
+    if (current < target_priority) {
+        vTaskPrioritySet(handle, target_priority);
+        logger.info("Raised task '{}' priority from {} to {}", task_name,
+                    static_cast<unsigned>(current), static_cast<unsigned>(target_priority));
+    }
+    return true;
+}
+
 // Camera task: starts RTSP server and sends frames in a loop.
 static void camera_task(void *arg) {
     espp::Logger logger({.tag = TAG, .level = espp::Logger::Verbosity::INFO});
 
     // arg is expected to be a pointer to a std::pair<std::string,int> allocated by starter
-        std::pair<std::string,int> *cfg = reinterpret_cast<std::pair<std::string,int> *>(arg);
-        std::string ip_address = cfg ? cfg->first : std::string();
-        int server_port = cfg ? cfg->second : 0;
-        if (cfg) delete cfg; // free starter-allocated config
+    std::pair<std::string,int> *cfg = reinterpret_cast<std::pair<std::string,int> *>(arg);
+    std::string ip_address = cfg ? cfg->first : std::string();
+    int server_port = cfg ? cfg->second : 0;
+    if (cfg) delete cfg; // free starter-allocated config
 
     // start RTSP server
     const std::string server_uri = fmt::format("rtsp://{}:{}/mjpeg/1", ip_address, server_port);
@@ -127,27 +149,56 @@ static void camera_task(void *arg) {
             .log_level = espp::Logger::Verbosity::WARN,
     });
     rtsp_server.start();
+    constexpr UBaseType_t kRtspTaskPriority = tskIDLE_PRIORITY + 4;
+    raise_task_priority("RTSP Accept Tas", kRtspTaskPriority, logger);
+    bool session_task_prio_set = false;
+
     logger.info("Heap free: internal={} B (largest={} B), psram={} B",
                 heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                 heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
                 heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 
+#if CONFIG_CAMERA_DUMMY_TEST_FRAME
+    void *raw_dummy = heap_caps_malloc(sizeof(kDummyJpeg), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    const uint8_t *dummy_ptr = kDummyJpeg;
+    if (raw_dummy) {
+        std::memcpy(raw_dummy, kDummyJpeg, sizeof(kDummyJpeg));
+        dummy_ptr = static_cast<const uint8_t *>(raw_dummy);
+        logger.info("Dummy JPEG copied to internal RAM ({} B)", sizeof(kDummyJpeg));
+    } else {
+        logger.warn("Internal RAM alloc failed; using dummy JPEG from flash");
+    }
+    std::span<const uint8_t> dummy_span(dummy_ptr, sizeof(kDummyJpeg));
+    {
+        espp::JpegFrame jpeg_frame(dummy_span);
+        logger.info("Dummy JPEG frame: {} B, {}x{}", jpeg_frame.get_data().size(),
+                    jpeg_frame.get_width(), jpeg_frame.get_height());
+        rtsp_server.send_frame(jpeg_frame);
+    }
+    size_t last_frame_bytes = sizeof(kDummyJpeg);
+#else
     // send one initial frame to ensure pipeline works
-    camera_fb_t *pic = esp_camera_fb_get();
-    if (pic) {
-        std::span<const uint8_t> frame_data(reinterpret_cast<const uint8_t *>(pic->buf), pic->len);
+    camera_fb_t *init_pic = esp_camera_fb_get();
+    if (init_pic) {
+        std::span<const uint8_t> frame_data(reinterpret_cast<const uint8_t *>(init_pic->buf),
+                                            init_pic->len);
         espp::JpegFrame jpeg_frame(frame_data);
         logger.info("Parsed JPEG image, num bytes: {}", jpeg_frame.get_data().size());
         logger.info("Created frame of size {}x{}", jpeg_frame.get_width(), jpeg_frame.get_height());
         rtsp_server.send_frame(jpeg_frame);
-        esp_camera_fb_return(pic);
+        esp_camera_fb_return(init_pic);
     } else {
         logger.warn("Failed to get initial camera frame");
     }
+    size_t last_frame_bytes = 0;
+#endif
 
     // main streaming loop
-    size_t last_frame_bytes = 0;
     for (;;) {
+        if (!session_task_prio_set) {
+            session_task_prio_set =
+                raise_task_priority("RtspSessionTask", kRtspTaskPriority, logger);
+        }
         if (!rtsp_server.has_active_sessions()) {
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
@@ -162,6 +213,9 @@ static void camera_task(void *arg) {
             vTaskDelay(pdMS_TO_TICKS(cooldown.count()));
             continue;
         }
+#if CONFIG_CAMERA_DUMMY_TEST_FRAME
+        rtsp_server.send_frame(dummy_span);
+#else
         camera_fb_t *pic = esp_camera_fb_get();
         if (!pic) {
             logger.warn("esp_camera_fb_get returned null");
@@ -172,6 +226,7 @@ static void camera_task(void *arg) {
         std::span<const uint8_t> frame_data(reinterpret_cast<const uint8_t *>(pic->buf), pic->len);
         rtsp_server.send_frame(frame_data);
         esp_camera_fb_return(pic);
+#endif
         auto period_ms = std::max<int>(
             100, static_cast<int>(rtsp_server.get_recommended_capture_period().count()));
         vTaskDelay(pdMS_TO_TICKS(period_ms));

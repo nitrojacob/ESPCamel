@@ -68,3 +68,4 @@ managed_components/
 dependencies.lock
 .vscode
 .agents/
+*__pycache__*

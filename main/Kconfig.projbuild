@@ -20,4 +20,12 @@ menu "ROVER Configuration"
             Maximum number of STA connection retries before falling back to
             SoftAP web provisioning.
 
+    config CAMERA_DUMMY_TEST_FRAME
+        bool "Camera A/B isolation: stream static dummy JPEG from RAM"
+        default n
+        help
+            Skip esp_camera_init() and camera capture, streaming a ~3.8 KB
+            320x240 JPEG from internal RAM over RTSP to isolate camera
+            hardware/DMA/PSRAM activity from Wi-Fi/RTSP TX performance.
+
 endmenu
