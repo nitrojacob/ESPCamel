@@ -6,6 +6,7 @@
 #include "logger.hpp"
 #include "rtsp_server.hpp"
 #include "jpeg_frame.hpp"
+#include <algorithm>
 #include <memory>
 #include <string>
 
@@ -178,9 +179,9 @@ static void camera_task(void *arg) {
         esp_camera_fb_return(pic);
 #endif
         constexpr int kBaseCapturePeriodMs = 100;
-        auto recommended_ms = (static_cast<int>(rtsp_server.get_recommended_capture_period().count()));
-        auto period_ms = (recommended_ms > kBaseCapturePeriodMs) ? recommended_ms
-                                                                 : kBaseCapturePeriodMs;
+        constexpr int kMaxCapturePeriodMs = 300;
+        auto recommended_ms = static_cast<int>(rtsp_server.get_recommended_capture_period().count());
+        auto period_ms = std::clamp(recommended_ms, kBaseCapturePeriodMs, kMaxCapturePeriodMs);
         vTaskDelay(pdMS_TO_TICKS(period_ms));
     }
 
