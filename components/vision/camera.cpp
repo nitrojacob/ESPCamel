@@ -1,3 +1,4 @@
+#include "camera.hpp"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_camera.h"
@@ -5,6 +6,7 @@
 #include "logger.hpp"
 #include "rtsp_server.hpp"
 #include "jpeg_frame.hpp"
+#include <memory>
 #include <string>
 
 #include "sdkconfig.h"
@@ -17,7 +19,7 @@
 
 static const char *TAG = "rover:camera";
 
-#if ESP_CAMERA_SUPPORTED
+#if ESP_CAMERA_SUPPORTED && !CONFIG_CAMERA_DUMMY_TEST_FRAME
 static camera_config_t camera_config = {
     .pin_pwdn = CAM_PIN_PWDN,
     .pin_reset = CAM_PIN_RESET,
@@ -52,9 +54,8 @@ static camera_config_t camera_config = {
     .grab_mode = CAMERA_GRAB_LATEST,
 };
 
-static esp_err_t init_camera_impl(void)
+static esp_err_t init_camera_hw(void)
 {
-    //initialize the camera
     esp_err_t err = esp_camera_init(&camera_config);
     if (err != ESP_OK)
     {
@@ -63,10 +64,10 @@ static esp_err_t init_camera_impl(void)
     }
     sensor_t *s = esp_camera_sensor_get();
     if (s == nullptr) {
-      ESP_LOGW(TAG, "Could not get camera sensor handle");
+        ESP_LOGW(TAG, "Could not get camera sensor handle");
     } else {
         err = s->set_saturation(s, 2);     // -2 to 2
-        if(err != ESP_OK)
+        if (err != ESP_OK)
         {
             ESP_LOGE(TAG, "Setting Camera Saturation Failed");
         }
@@ -76,68 +77,31 @@ static esp_err_t init_camera_impl(void)
 
     return ESP_OK;
 }
-
-struct CameraInitCtx {
-    TaskHandle_t waiter;
-    esp_err_t result;
-};
-
-static void camera_init_task(void *arg) {
-    auto *ctx = static_cast<CameraInitCtx *>(arg);
-    ctx->result = init_camera_impl();
-    xTaskNotifyGive(ctx->waiter);
-    vTaskDelete(nullptr);
-}
-
-esp_err_t init_camera(void)
-{
-    if (xPortGetCoreID() == 1) {
-        return init_camera_impl();
-    }
-    CameraInitCtx ctx{.waiter = xTaskGetCurrentTaskHandle(), .result = ESP_FAIL};
-    BaseType_t res = xTaskCreatePinnedToCore(
-        camera_init_task,
-        "cam_init",
-        4096,
-        &ctx,
-        tskIDLE_PRIORITY + 2,
-        nullptr,
-        1);
-    if (res != pdPASS) {
-        ESP_LOGE(TAG, "Failed to create Core 1 camera init task");
-        return ESP_FAIL;
-    }
-    ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
-    return ctx.result;
-}
 #endif
 
-static bool raise_task_priority(const char *task_name, UBaseType_t target_priority,
-                                espp::Logger &logger) {
-    TaskHandle_t handle = xTaskGetHandle(task_name);
-    if (!handle) {
-        return false;
-    }
-    UBaseType_t current = uxTaskPriorityGet(handle);
-    if (current < target_priority) {
-        vTaskPrioritySet(handle, target_priority);
-        logger.info("Raised task '{}' priority from {} to {}", task_name,
-                    static_cast<unsigned>(current), static_cast<unsigned>(target_priority));
-    }
-    return true;
-}
-
-// Camera task: starts RTSP server and sends frames in a loop.
+// Camera task (pinned to Core 1): initializes camera hardware, starts RTSP server, and streams frames.
 static void camera_task(void *arg) {
     espp::Logger logger({.tag = TAG, .level = espp::Logger::Verbosity::INFO});
+    std::unique_ptr<std::string> ip_cfg(static_cast<std::string *>(arg));
+    std::string ip_address = ip_cfg ? *ip_cfg : std::string();
+    ip_cfg.reset();
 
-    // arg is expected to be a pointer to a std::pair<std::string,int> allocated by starter
-    std::pair<std::string,int> *cfg = reinterpret_cast<std::pair<std::string,int> *>(arg);
-    std::string ip_address = cfg ? cfg->first : std::string();
-    int server_port = cfg ? cfg->second : 0;
-    if (cfg) delete cfg; // free starter-allocated config
+#if CONFIG_CAMERA_DUMMY_TEST_FRAME
+    logger.warn("Camera A/B isolation test active: skipping esp_camera_init()");
+#elif ESP_CAMERA_SUPPORTED
+    if (init_camera_hw() != ESP_OK) {
+        vTaskDelete(nullptr);
+        return;
+    }
+    logger.info("Camera initialized on Core {}", xPortGetCoreID());
+#else
+    logger.error("Camera not supported on this target");
+    vTaskDelete(nullptr);
+    return;
+#endif
 
     // start RTSP server
+    const int server_port = CONFIG_RTSP_SERVER_PORT;
     const std::string server_uri = fmt::format("rtsp://{}:{}/mjpeg/1", ip_address, server_port);
     logger.info("Starting RTSP Server on port {}", server_port);
     logger.info("RTSP URI: {}", server_uri);
@@ -149,9 +113,6 @@ static void camera_task(void *arg) {
             .log_level = espp::Logger::Verbosity::WARN,
     });
     rtsp_server.start();
-    constexpr UBaseType_t kRtspTaskPriority = tskIDLE_PRIORITY + 4;
-    raise_task_priority("RTSP Accept Tas", kRtspTaskPriority, logger);
-    bool session_task_prio_set = false;
 
 #if CONFIG_CAMERA_DUMMY_TEST_FRAME
     void *raw_dummy = heap_caps_malloc(sizeof(kDummyJpeg), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
@@ -188,18 +149,15 @@ static void camera_task(void *arg) {
 
     // main streaming loop
     for (;;) {
-        if (!session_task_prio_set) {
-            session_task_prio_set =
-                raise_task_priority("RtspSessionTask", kRtspTaskPriority, logger);
-        }
         if (!rtsp_server.has_active_sessions()) {
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
         auto cooldown = rtsp_server.get_capture_cooldown();
         if (cooldown.count() > 0) {
-            logger.warn("RTSP cooldown {} ms", cooldown.count());
-            vTaskDelay(pdMS_TO_TICKS(cooldown.count()));
+            auto backoff_ms = cooldown.count();
+            logger.warn("RTSP cooldown {} ms (backing off {} ms)", cooldown.count(), backoff_ms);
+            vTaskDelay(pdMS_TO_TICKS(backoff_ms));
             continue;
         }
 #if CONFIG_CAMERA_DUMMY_TEST_FRAME
@@ -215,28 +173,30 @@ static void camera_task(void *arg) {
         rtsp_server.send_frame(frame_data);
         esp_camera_fb_return(pic);
 #endif
-        auto period_ms = std::max<int>(
-            100, static_cast<int>(rtsp_server.get_recommended_capture_period().count()));
+        constexpr int kBaseCapturePeriodMs = 100;
+        auto recommended_ms = (static_cast<int>(rtsp_server.get_recommended_capture_period().count()));
+        auto period_ms = (recommended_ms > kBaseCapturePeriodMs) ? recommended_ms
+                                                                 : kBaseCapturePeriodMs;
         vTaskDelay(pdMS_TO_TICKS(period_ms));
     }
 
     vTaskDelete(nullptr);
 }
 
-void start_camera_task(UBaseType_t priority, uint32_t stack_size, const std::string &ip, int port) {
-    // allocate cfg on heap and pass to task; task will free it when starting if needed
-    auto *cfg = new std::pair<std::string,int>(ip, port);
+void camera_init(const std::string &ip) {
+    auto *ip_cfg = new std::string(ip);
+    constexpr uint32_t kCameraTaskStackSize = 8192;
     BaseType_t res = xTaskCreatePinnedToCore(
         camera_task,
         "camera",
-        stack_size,
-        cfg,
-        priority,
+        kCameraTaskStackSize,
+        ip_cfg,
+        tskIDLE_PRIORITY + CONFIG_CAMERA_TASK_PRIORITY_OFFSET,
         nullptr,
         1); // pin to core 1
     if (res != pdPASS) {
         espp::Logger logger({.tag = TAG, .level = espp::Logger::Verbosity::ERROR});
         logger.error("Failed to create camera task (xTaskCreatePinnedToCore returned {} )", (int)res);
-        delete cfg;
+        delete ip_cfg;
     }
 }

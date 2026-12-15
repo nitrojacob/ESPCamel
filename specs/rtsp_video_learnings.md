@@ -22,10 +22,9 @@
 ### A. Core Separation & Task Priorities
 - **Core 0 (Networking):** `CONFIG_ESP_WIFI_TASK_PINNED_TO_CORE_0=y`, `CONFIG_LWIP_TCPIP_TASK_AFFINITY_CPU0=y`, `CONFIG_LWIP_TCPIP_TASK_PRIO=23`.
 - **Core 1 (Camera & App):**
-  - `CONFIG_CAMERA_CORE1=y` (`cam_task`), `init_camera()` trampoline (`camera_init_task` on Core 1 so camera I2S DMA ISRs attach to Core 1 instead of Core 0), `camera_task` pinned to Core 1 (`tskIDLE_PRIORITY + 3`), and `motion_task` pinned to Core 1 (`tskIDLE_PRIORITY + 5`).
-- **Fixing `RtspServer` idle-priority starvation:**
-  - `espp::RtspServer` spawns `RTSP Accept Tas` and `RtspSessionTask` via `espp::Task` defaults at priority `0` (`tskIDLE_PRIORITY`).
-  - `components/vision/camera.cpp` promotes both to `tskIDLE_PRIORITY + 4` using `xTaskGetHandle()` / `vTaskPrioritySet()` (querying `< 16`-character FreeRTOS names to satisfy `configASSERT(strlen(name) < configMAX_TASK_NAME_LEN)`).
+  - `CONFIG_CAMERA_CORE1=y` (`cam_task`), `camera_init()` spawning `camera_task` pinned to Core 1 (`tskIDLE_PRIORITY + CONFIG_CAMERA_TASK_PRIORITY_OFFSET`, default `3`) where `esp_camera_init()` runs so camera I2S DMA ISRs attach to Core 1 instead of Core 0, and `motion_task` pinned to Core 1 (`tskIDLE_PRIORITY + CONFIG_MOTION_TASK_PRIORITY_OFFSET`, default `5`).
+- **`RtspServer` task priorities (`espp::Task` defaults):**
+  - `espp::RtspServer` spawns `RTSP Accept Tas` and `RtspSessionTask` via `espp::Task` defaults at priority `0` (`tskIDLE_PRIORITY`). Temporarily promoting them to priority `4` was tested and later removed (`RtspServer` runs with its default task priorities).
 
 ### B. Preventing Latency Queueing (Framebuffer & Wi-Fi TX)
 - **Framebuffer freshness in PSRAM:** Changed `camera_config` from `.fb_count = 1`, `CAMERA_GRAB_WHEN_EMPTY` to **`.fb_count = 2`, `.grab_mode = CAMERA_GRAB_LATEST`** while retaining `.fb_location = CAMERA_FB_IN_PSRAM`. `CAMERA_GRAB_WHEN_EMPTY` held stale frames across `RtspServer` cooldowns; `CAMERA_GRAB_LATEST` overwrites unread buffers so `esp_camera_fb_get()` always returns the latest frame.

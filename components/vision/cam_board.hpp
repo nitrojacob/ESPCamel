@@ -1,5 +1,5 @@
-#ifndef __CAMERA_HPP__
-#define __CAMERA_HPP__
+#ifndef __CAM_BOARD_HPP__
+#define __CAM_BOARD_HPP__
 
 //#define BOARD_WROVER_KIT 1
 #define BOARD_ESP32CAM_AITHINKER 1
