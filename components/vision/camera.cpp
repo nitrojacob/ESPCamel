@@ -1,7 +1,6 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "esp_camera.h"
-#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "logger.hpp"
 #include "rtsp_server.hpp"
@@ -11,6 +10,7 @@
 #include "sdkconfig.h"
 #include "cam_board.hpp"
 #if CONFIG_CAMERA_DUMMY_TEST_FRAME
+#include "esp_heap_caps.h"
 #include "dummy_frame.hpp"
 #include <cstring>
 #endif
@@ -153,11 +153,6 @@ static void camera_task(void *arg) {
     raise_task_priority("RTSP Accept Tas", kRtspTaskPriority, logger);
     bool session_task_prio_set = false;
 
-    logger.info("Heap free: internal={} B (largest={} B), psram={} B",
-                heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
-                heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
-
 #if CONFIG_CAMERA_DUMMY_TEST_FRAME
     void *raw_dummy = heap_caps_malloc(sizeof(kDummyJpeg), MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
     const uint8_t *dummy_ptr = kDummyJpeg;
@@ -175,7 +170,6 @@ static void camera_task(void *arg) {
                     jpeg_frame.get_width(), jpeg_frame.get_height());
         rtsp_server.send_frame(jpeg_frame);
     }
-    size_t last_frame_bytes = sizeof(kDummyJpeg);
 #else
     // send one initial frame to ensure pipeline works
     camera_fb_t *init_pic = esp_camera_fb_get();
@@ -190,7 +184,6 @@ static void camera_task(void *arg) {
     } else {
         logger.warn("Failed to get initial camera frame");
     }
-    size_t last_frame_bytes = 0;
 #endif
 
     // main streaming loop
@@ -205,11 +198,7 @@ static void camera_task(void *arg) {
         }
         auto cooldown = rtsp_server.get_capture_cooldown();
         if (cooldown.count() > 0) {
-            logger.warn("RTSP cooldown {} ms (last_frame={} B, internal={} B, largest={} B)",
-                        cooldown.count(),
-                        last_frame_bytes,
-                        heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
-                        heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+            logger.warn("RTSP cooldown {} ms", cooldown.count());
             vTaskDelay(pdMS_TO_TICKS(cooldown.count()));
             continue;
         }
@@ -222,7 +211,6 @@ static void camera_task(void *arg) {
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
-        last_frame_bytes = pic->len;
         std::span<const uint8_t> frame_data(reinterpret_cast<const uint8_t *>(pic->buf), pic->len);
         rtsp_server.send_frame(frame_data);
         esp_camera_fb_return(pic);
