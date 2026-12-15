@@ -3,7 +3,7 @@ import os
 import sys
 
 # espp::RtspServer only supports RTP/AVP/UDP (not RTP/AVP/TCP interleaved).
-os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;udp"
+os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;udp|fflags;nobuffer|flags;low_delay|max_delay;0"
 
 import cv2
 
@@ -19,6 +19,7 @@ def main():
     print("Connecting to", uri)
 
     cap = cv2.VideoCapture(uri, cv2.CAP_FFMPEG)
+    cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
 
     if not cap.isOpened():
         print("Failed to open RTSP stream")
