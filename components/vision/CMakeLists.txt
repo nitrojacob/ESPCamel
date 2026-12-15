@@ -3,4 +3,6 @@ idf_component_register(
     camera.cpp
   INCLUDE_DIRS
     .
-) 
+  PRIV_REQUIRES
+    perf
+)

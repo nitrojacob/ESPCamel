@@ -6,6 +6,7 @@
 
 #include "camera.hpp"
 #include "motion.hpp"
+#include "stats.hpp"
 #include "wifi_conn.hpp"
 
 static const char *TAG = "rover:main";
@@ -18,6 +19,7 @@ extern "C" void app_main(void) {
   std::string ip_address = comm::wifi_connect();
 
   camera_init(ip_address);
+  stats::start_stat_service();
 
   // start the motion websocket listener task (separate FreeRTOS task)
   motion::start_motion_listener(tskIDLE_PRIORITY + CONFIG_MOTION_TASK_PRIORITY_OFFSET, 8192);

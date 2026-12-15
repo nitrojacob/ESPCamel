@@ -16,13 +16,7 @@
 #include <vector>
 #include "wheel.h"
 #include "ota_update.hpp"
-
-#if defined(CONFIG_DOWNSTREAM_PORT)
-static constexpr int kDownstreamPort = CONFIG_DOWNSTREAM_PORT;
-#else
-// If the project does not provide a config for the downstream port, use 9000.
-static constexpr int kDownstreamPort = 9000;
-#endif
+#include "ws_server.hpp"
 
 static const char *TAG = "rover:motion";
 
@@ -122,130 +116,96 @@ static esp_err_t ws_handler(httpd_req_t *req) {
   }
 }
 
-// Task to start the http server which hosts the websocket endpoint. The task
-// will retry starting the server on failure and never exit.
+// Task to register the /motion WebSocket endpoint and process queued commands.
 static void motion_task(void *arg) {
   espp::Logger logger({.tag = TAG, .level = espp::Logger::Verbosity::INFO});
-  const TickType_t kShortBackoff = pdMS_TO_TICKS(200);
-  const TickType_t kLongBackoff = pdMS_TO_TICKS(2000);
+  const TickType_t kRetryDelay = pdMS_TO_TICKS(2000);
+
+  if (!motion_queue) {
+    motion_queue = xQueueCreate(8, sizeof(MotionMsg));
+    if (!motion_queue) {
+      logger.error("Failed to create motion_queue");
+      vTaskDelete(nullptr);
+      return;
+    }
+  }
+
+  while (!comm::ws_server::register_ws_handler("/motion", ws_handler)) {
+    logger.error("Failed to register /motion WebSocket handler; retrying...");
+    vTaskDelay(kRetryDelay);
+  }
 
   for (;;) {
-    logger.info("Starting HTTP/WebSocket server on port {}", kDownstreamPort);
-    httpd_handle_t server = nullptr;
-    httpd_config_t config = HTTPD_DEFAULT_CONFIG();
-    config.server_port = kDownstreamPort;
-    esp_err_t ret = httpd_start(&server, &config);
-    if (ret != ESP_OK) {
-      logger.error("httpd_start failed: {}. retrying...", (int)ret);
-      vTaskDelay(kLongBackoff);
-      continue;
-    }
+    MotionMsg msg;
+    if (xQueueReceive(motion_queue, &msg, portMAX_DELAY) == pdTRUE) {
+      std::string payload(msg.payload, msg.len);
 
-    // register websocket URI
-    httpd_uri_t ws_uri = {};
-    ws_uri.uri = "/motion";
-    ws_uri.method = HTTP_GET;
-    ws_uri.handler = ws_handler;
-    ws_uri.user_ctx = nullptr;
-    ws_uri.is_websocket = true;
-    ret = httpd_register_uri_handler(server, &ws_uri);
-    if (ret != ESP_OK) {
-      logger.error("register ws handler failed: {}. shutting down server and retrying...", (int)ret);
-      httpd_stop(server);
-      vTaskDelay(kLongBackoff);
-      continue;
-    }
+      bool parsed = false;
+      char cmd_buf[64] = {0};
+      bool has_cmd = false;
+      int value_int = 0;
+      bool has_value = false;
+      int speed_int = 100;
+      bool has_speed = false;
 
-    // server started successfully; sleep here — httpd handles the connections.
-    // create queue for motion messages
-    if (!motion_queue) {
-      motion_queue = xQueueCreate(8, sizeof(MotionMsg));
-      if (!motion_queue) {
-        logger.error("Failed to create motion_queue");
-      }
-    }
-
-    // processing loop: dequeue messages, parse JSON/plain-text, and log cmd/value
-    while (server) {
-      MotionMsg msg;
-      if (motion_queue && xQueueReceive(motion_queue, &msg, kLongBackoff) == pdTRUE) {
-        std::string payload(msg.payload, msg.len);
-
-        bool parsed = false;
-        char cmd_buf[64] = {0};
-        bool has_cmd = false;
-        int value_int = 0;
-        bool has_value = false;
-        int speed_int = 100;
-        bool has_speed = false;
-
-        cJSON *json = cJSON_ParseWithLength(payload.c_str(), payload.size());
-        if (json) {
-          cJSON *jcmd = cJSON_GetObjectItemCaseSensitive(json, "cmd");
-          if (cJSON_IsString(jcmd) && (jcmd->valuestring != nullptr)) {
-            strncpy(cmd_buf, jcmd->valuestring, sizeof(cmd_buf) - 1);
-            has_cmd = true;
-          }
-          cJSON *jval = cJSON_GetObjectItemCaseSensitive(json, "value");
-          if (cJSON_IsNumber(jval)) {
-            value_int = jval->valueint;
-            has_value = true;
-          }
-          cJSON *jspeed = cJSON_GetObjectItemCaseSensitive(json, "speed");
-          if (cJSON_IsNumber(jspeed)) {
-            speed_int = jspeed->valueint;
-            has_speed = true;
-          }
-          // Special case: ota command expects a 'url' string in the JSON payload.
-          if (strcasecmp(cmd_buf, "ota") == 0) {
-            // try to parse url from payload JSON
-            cJSON *jurl = cJSON_GetObjectItemCaseSensitive(json, "url");
-            if (cJSON_IsString(jurl) && (jurl->valuestring != nullptr)) {
-              std::string url(jurl->valuestring);
-              logger.info("Starting OTA from URL: {}", url);
-              if (!ota_start_from_url(url.c_str())) {
-                logger.error("Failed to start OTA task");
-              }
-            } else {
-              logger.warn("OTA command missing 'url' string field");
-            }
-          }
-          if (has_cmd) {
-            if (has_value && has_speed) {
-              logger.info("Motion message received: {} {} speed={}", cmd_buf, value_int, speed_int);
-            } else if (has_value) {
-              logger.info("Motion message received: {} {}", cmd_buf, value_int);
-            } else if (has_speed) {
-              logger.info("Motion message received: {} speed={}", cmd_buf, speed_int);
-            } else {
-              logger.info("Motion message received: {}", cmd_buf);
-            }
-            parsed = true;
-          }
-          cJSON_Delete(json);
+      cJSON *json = cJSON_ParseWithLength(payload.c_str(), payload.size());
+      if (json) {
+        cJSON *jcmd = cJSON_GetObjectItemCaseSensitive(json, "cmd");
+        if (cJSON_IsString(jcmd) && (jcmd->valuestring != nullptr)) {
+          strncpy(cmd_buf, jcmd->valuestring, sizeof(cmd_buf) - 1);
+          has_cmd = true;
         }
-
-        if (parsed) {
-          // Map known command strings to wheel API. If unknown, stop.
-          int speed_to_use = has_speed ? speed_int : 100;
-          if (strcasecmp(cmd_buf, "forward") == 0) {
-            wheel_update(WHEEL_FORWARD, has_value ? value_int : 0, speed_to_use);
-          } else if (strcasecmp(cmd_buf, "backward") == 0) {
-            wheel_update(WHEEL_BACKWARD, has_value ? value_int : 0, speed_to_use);
-          } else if (strcasecmp(cmd_buf, "stop") == 0) {
-            wheel_update(WHEEL_STOP, 0, 0);
+        cJSON *jval = cJSON_GetObjectItemCaseSensitive(json, "value");
+        if (cJSON_IsNumber(jval)) {
+          value_int = jval->valueint;
+          has_value = true;
+        }
+        cJSON *jspeed = cJSON_GetObjectItemCaseSensitive(json, "speed");
+        if (cJSON_IsNumber(jspeed)) {
+          speed_int = jspeed->valueint;
+          has_speed = true;
+        }
+        // Special case: ota command expects a 'url' string in the JSON payload.
+        if (strcasecmp(cmd_buf, "ota") == 0) {
+          cJSON *jurl = cJSON_GetObjectItemCaseSensitive(json, "url");
+          if (cJSON_IsString(jurl) && (jurl->valuestring != nullptr)) {
+            std::string url(jurl->valuestring);
+            logger.info("Starting OTA from URL: {}", url);
+            if (!ota_start_from_url(url.c_str())) {
+              logger.error("Failed to start OTA task");
+            }
           } else {
-            // unknown command -> stop for safety
-            wheel_update(WHEEL_STOP, 0, 0);
+            logger.warn("OTA command missing 'url' string field");
           }
         }
+        if (has_cmd) {
+          if (has_value && has_speed) {
+            logger.info("Motion message received: {} {} speed={}", cmd_buf, value_int, speed_int);
+          } else if (has_value) {
+            logger.info("Motion message received: {} {}", cmd_buf, value_int);
+          } else if (has_speed) {
+            logger.info("Motion message received: {} speed={}", cmd_buf, speed_int);
+          } else {
+            logger.info("Motion message received: {}", cmd_buf);
+          }
+          parsed = true;
+        }
+        cJSON_Delete(json);
       }
-      // otherwise loop and keep server running
-    }
 
-    // cleanup if we exit loop
-    if (server) httpd_stop(server);
-    vTaskDelay(kLongBackoff);
+      if (parsed) {
+        int speed_to_use = has_speed ? speed_int : 100;
+        if (strcasecmp(cmd_buf, "forward") == 0) {
+          wheel_update(WHEEL_FORWARD, has_value ? value_int : 0, speed_to_use);
+        } else if (strcasecmp(cmd_buf, "backward") == 0) {
+          wheel_update(WHEEL_BACKWARD, has_value ? value_int : 0, speed_to_use);
+        } else if (strcasecmp(cmd_buf, "stop") == 0) {
+          wheel_update(WHEEL_STOP, 0, 0);
+        } else {
+          wheel_update(WHEEL_STOP, 0, 0);
+        }
+      }
+    }
   }
 
   vTaskDelete(nullptr);

@@ -3,12 +3,14 @@ idf_component_register(
     ota_update.cpp
     wifi_ap_prov.cpp
     wifi_conn.cpp
+    ws_server.cpp
   INCLUDE_DIRS
     .
+  REQUIRES
+    esp_http_server
   PRIV_REQUIRES
     nvs_flash
     esp_wifi
-    esp_http_server
     esp_http_client
     esp_https_ota
     esp_driver_gpio

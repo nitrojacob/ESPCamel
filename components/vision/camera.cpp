@@ -11,6 +11,7 @@
 
 #include "sdkconfig.h"
 #include "cam_board.hpp"
+#include "stats.hpp"
 #if CONFIG_CAMERA_DUMMY_TEST_FRAME
 #include "esp_heap_caps.h"
 #include "dummy_frame.hpp"
@@ -156,12 +157,14 @@ static void camera_task(void *arg) {
         auto cooldown = rtsp_server.get_capture_cooldown();
         if (cooldown.count() > 0) {
             auto backoff_ms = cooldown.count();
+            stats::record_frame_drop(static_cast<uint32_t>(backoff_ms));
             logger.warn("RTSP cooldown {} ms (backing off {} ms)", cooldown.count(), backoff_ms);
             vTaskDelay(pdMS_TO_TICKS(backoff_ms));
             continue;
         }
 #if CONFIG_CAMERA_DUMMY_TEST_FRAME
         rtsp_server.send_frame(dummy_span);
+        stats::record_frame_sent();
 #else
         camera_fb_t *pic = esp_camera_fb_get();
         if (!pic) {
@@ -171,6 +174,7 @@ static void camera_task(void *arg) {
         }
         std::span<const uint8_t> frame_data(reinterpret_cast<const uint8_t *>(pic->buf), pic->len);
         rtsp_server.send_frame(frame_data);
+        stats::record_frame_sent();
         esp_camera_fb_return(pic);
 #endif
         constexpr int kBaseCapturePeriodMs = 100;
