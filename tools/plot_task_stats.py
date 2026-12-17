@@ -371,12 +371,14 @@ def main():
     parser = argparse.ArgumentParser(
         description="Capture /stat WebSocket task telemetry and plot task runtimes vs frame drops."
     )
-    parser.add_argument("--host", help="ESPCamel IP address (required for live capture)")
+    parser.add_argument(
+        "target",
+        help="ESPCamel host/IP for live capture, or path to an existing .jsonl capture file",
+    )
     parser.add_argument("--port", type=int, default=9000, help="WebSocket server port (default: 9000)")
     parser.add_argument("--path", default="/stat", help="WebSocket endpoint path (default: /stat)")
     parser.add_argument("--duration", type=float, default=0.0, help="Capture duration in seconds (0 = until Ctrl+C)")
     parser.add_argument("--save", help="Output JSONL path for live capture")
-    parser.add_argument("--input", help="Replay and plot an existing JSONL capture file")
     parser.add_argument("--out", help="Save plot image (e.g. stats.png)")
     parser.add_argument("--top-n", type=int, default=8, help="Number of top tasks to plot (default: 8)")
     parser.add_argument("--include-idle", action="store_true", help="Include IDLE0/IDLE1 tasks in top-N chart")
@@ -385,13 +387,13 @@ def main():
     parser.add_argument("--no-show", action="store_true", help="Do not open interactive window (save PNG only)")
     args = parser.parse_args()
 
-    if args.input:
-        records = load_jsonl(args.input)
-    elif args.host:
-        records = capture_live(args)
+    if os.path.isfile(args.target) or args.target.endswith(".jsonl"):
+        if not os.path.isfile(args.target):
+            parser.error(f"Capture file not found: {args.target}")
+        records = load_jsonl(args.target)
     else:
-        parser.error("Provide --host for live capture or --input for offline plotting")
-        return 2
+        args.host = args.target
+        records = capture_live(args)
 
     print_summary(records)
     return plot_records(records, args)

@@ -1,7 +1,10 @@
 #include "motion.hpp"
 
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <charconv>
+#include <cstdint>
 #include <cstring>
 #include <strings.h>
 
@@ -10,6 +13,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/queue.h"
+#include "freertos/timers.h"
 
 #include "esp_http_server.h"
 #include "cJSON.h"
@@ -22,15 +26,41 @@ static const char *TAG = "rover:motion";
 
 namespace motion {
 
-// Message passed from WebSocket handler to the motion task. Contains the raw
-// payload (text or JSON). Motion task will parse and act on it.
+// Message passed from WebSocket handler or stop timer to the motion task.
 struct MotionMsg {
   static constexpr size_t kMaxPayload = 256;
   char payload[kMaxPayload];
   size_t len{0};
+  bool from_stop_timer{false};
+  // Tracks which WebSocket command sequence armed the stop timer so stale timer
+  // expirations queued concurrently on Tmr Svc are ignored if a newer command arrived.
+  uint32_t command_seq{0};
 };
 
 static QueueHandle_t motion_queue = nullptr;
+static std::atomic<uint32_t> s_latest_command_seq{0};
+static TimerHandle_t s_stop_timer = nullptr;
+
+static void stop_timer_callback(TimerHandle_t timer) {
+  static constexpr const char kStopJson[] = "{\"cmd\":\"stop\"}";
+  MotionMsg msg{};
+  memcpy(msg.payload, kStopJson, sizeof(kStopJson));
+  msg.len = sizeof(kStopJson) - 1;
+  msg.from_stop_timer = true;
+  msg.command_seq =
+      static_cast<uint32_t>(reinterpret_cast<uintptr_t>(pvTimerGetTimerID(timer)));
+  if (motion_queue) {
+    if (xQueueSend(motion_queue, &msg, 0) != pdTRUE) {
+      wheel_update(WHEEL_STOP, 0, 0);
+    }
+  }
+}
+
+static void cancel_pending_stop_timer() {
+  if (s_stop_timer != nullptr && xTimerIsTimerActive(s_stop_timer) != pdFALSE) {
+    xTimerStop(s_stop_timer, pdMS_TO_TICKS(50));
+  }
+}
 
 // WebSocket handler: receives text frames (plain text or JSON), pushes to queue,
 // and sends back a small JSON ack.
@@ -83,6 +113,8 @@ static esp_err_t ws_handler(httpd_req_t *req) {
     // forward raw payload (copied into msg) to motion task; parsing will be done there
     if (msg.len > 0) {
       if (motion_queue) {
+        msg.from_stop_timer = false;
+        msg.command_seq = s_latest_command_seq.fetch_add(1, std::memory_order_acq_rel) + 1;
         if (xQueueSend(motion_queue, &msg, pdMS_TO_TICKS(100)) != pdTRUE) {
           logger.warn("motion_queue full, dropping message");
         }
@@ -130,6 +162,18 @@ static void motion_task(void *arg) {
     }
   }
 
+  if (!s_stop_timer) {
+    s_stop_timer = xTimerCreate(
+        "motion_stop",
+        pdMS_TO_TICKS(100),
+        pdFALSE,
+        nullptr,
+        stop_timer_callback);
+    if (!s_stop_timer) {
+      logger.error("Failed to create motion_stop timer");
+    }
+  }
+
   while (!comm::ws_server::register_ws_handler("/motion", ws_handler)) {
     logger.error("Failed to register /motion WebSocket handler; retrying...");
     vTaskDelay(kRetryDelay);
@@ -138,6 +182,12 @@ static void motion_task(void *arg) {
   for (;;) {
     MotionMsg msg;
     if (xQueueReceive(motion_queue, &msg, portMAX_DELAY) == pdTRUE) {
+      if (msg.from_stop_timer &&
+          msg.command_seq != s_latest_command_seq.load(std::memory_order_acquire)) {
+        continue;
+      }
+      cancel_pending_stop_timer();
+
       std::string payload(msg.payload, msg.len);
 
       bool parsed = false;
@@ -147,6 +197,8 @@ static void motion_task(void *arg) {
       bool has_value = false;
       int speed_int = 100;
       bool has_speed = false;
+      int time_ms = 0;
+      bool has_time = false;
 
       cJSON *json = cJSON_ParseWithLength(payload.c_str(), payload.size());
       if (json) {
@@ -165,6 +217,11 @@ static void motion_task(void *arg) {
           speed_int = jspeed->valueint;
           has_speed = true;
         }
+        cJSON *jtime = cJSON_GetObjectItemCaseSensitive(json, "time_ms");
+        if (cJSON_IsNumber(jtime)) {
+          time_ms = jtime->valueint;
+          has_time = true;
+        }
         // Special case: ota command expects a 'url' string in the JSON payload.
         if (strcasecmp(cmd_buf, "ota") == 0) {
           cJSON *jurl = cJSON_GetObjectItemCaseSensitive(json, "url");
@@ -179,15 +236,10 @@ static void motion_task(void *arg) {
           }
         }
         if (has_cmd) {
-          if (has_value && has_speed) {
-            logger.info("Motion message received: {} {} speed={}", cmd_buf, value_int, speed_int);
-          } else if (has_value) {
-            logger.info("Motion message received: {} {}", cmd_buf, value_int);
-          } else if (has_speed) {
-            logger.info("Motion message received: {} speed={}", cmd_buf, speed_int);
-          } else {
-            logger.info("Motion message received: {}", cmd_buf);
-          }
+          logger.info("Motion message received: {} val={}({}) speed={}({}) time_ms={}({})",
+                      cmd_buf, value_int, has_value ? "set" : "def",
+                      speed_int, has_speed ? "set" : "def",
+                      time_ms, has_time ? "set" : "def");
           parsed = true;
         }
         cJSON_Delete(json);
@@ -195,14 +247,34 @@ static void motion_task(void *arg) {
 
       if (parsed) {
         int speed_to_use = has_speed ? speed_int : 100;
+        bool is_moving_cmd = false;
         if (strcasecmp(cmd_buf, "forward") == 0) {
           wheel_update(WHEEL_FORWARD, has_value ? value_int : 0, speed_to_use);
+          is_moving_cmd = true;
         } else if (strcasecmp(cmd_buf, "backward") == 0) {
           wheel_update(WHEEL_BACKWARD, has_value ? value_int : 0, speed_to_use);
+          is_moving_cmd = true;
         } else if (strcasecmp(cmd_buf, "stop") == 0) {
           wheel_update(WHEEL_STOP, 0, 0);
         } else {
           wheel_update(WHEEL_STOP, 0, 0);
+        }
+
+        if (is_moving_cmd && time_ms > 0 &&
+            msg.command_seq == s_latest_command_seq.load(std::memory_order_acquire)) {
+          TickType_t ticks = std::max<TickType_t>(1, pdMS_TO_TICKS(time_ms));
+          if (s_stop_timer != nullptr) {
+            vTimerSetTimerID(
+                s_stop_timer,
+                reinterpret_cast<void *>(static_cast<uintptr_t>(msg.command_seq)));
+          }
+          if (s_stop_timer == nullptr ||
+              xTimerChangePeriod(s_stop_timer, ticks, pdMS_TO_TICKS(50)) != pdPASS) {
+            logger.error("Failed to arm one-shot stop timer ({} ms); stopping for safety",
+                         time_ms);
+            cancel_pending_stop_timer();
+            wheel_update(WHEEL_STOP, 0, 0);
+          }
         }
       }
     }

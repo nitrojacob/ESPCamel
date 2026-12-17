@@ -24,13 +24,13 @@ def main():
         speed = 80
         # Examples now include optional 'speed' (0..100) to set base_percent
         examples = [
-            {"cmd": "forward", "value": 0, "speed": 100},
-            {"cmd": "forward", "value": 0, "speed": speed},
-            {"cmd": "forward", "value": 30, "speed": speed},
-            {"cmd": "forward", "value": 0, "speed": speed},
-            {"cmd": "forward", "value": -30, "speed": speed},
-            {"cmd": "forward", "value": 0, "speed": speed},
-            {"cmd": "stop"},
+            {"cmd": "forward", "value": 0, "speed": 100, "time_ms": 0},
+            {"cmd": "forward", "value": 0, "speed": speed, "time_ms": 0},
+            {"cmd": "forward", "value": 30, "speed": speed, "time_ms": 0},
+            {"cmd": "forward", "value": 0, "speed": speed, "time_ms": 0},
+            {"cmd": "forward", "value": -30, "speed": speed, "time_ms": 0},
+            {"cmd": "forward", "value": 0, "speed": speed, "time_ms": 0},
+            {"cmd": "stop", "time_ms": 0},
         ]
         for ex in examples:
             payload = ex if isinstance(ex, str) else json.dumps(ex)

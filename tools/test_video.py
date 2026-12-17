@@ -7,8 +7,6 @@ os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;udp|fflags;nobuffe
 
 import cv2
 
-# Replace with your RTSP stream URI
-#uri = "rtsp://192.168.0.125:8554/mjpeg/1"
 def main():
     if len(sys.argv) < 2:
         print("Usage: test_motion.py <host> [port]")

@@ -18,11 +18,10 @@ Dependencies:
   pip install websocket-client
 
 Usage example:
-  python3 ota.py \
-    --file build/ESPCamel.bin \
+  python3 ota.py 192.168.1.42 build/ESPCamel.bin \
     --serve-host 0.0.0.0 --serve-port 8443 \
     --cert ota_certs/cert.pem --key ota_certs/key.pem \
-    --device 192.168.1.42 --device-port 9000
+    --device-port 9000
 
 The script will:
 - Create the cert/key if not provided and openssl is available (self-signed)
@@ -144,12 +143,12 @@ def find_local_ip(target_ip: str) -> str:
 
 def main():
     parser = argparse.ArgumentParser(description="Serve firmware over HTTPS and trigger OTA via websocket")
-    parser.add_argument("--file", required=True, help="Firmware file to serve (path)")
+    parser.add_argument("device", help="Device IP address to contact (websocket)")
+    parser.add_argument("file", help="Firmware file to serve (path)")
     parser.add_argument("--serve-host", default="0.0.0.0", help="Host to bind HTTPS server to")
     parser.add_argument("--serve-port", type=int, default=8443, help="HTTPS server port")
     parser.add_argument("--cert", default="../ota_certs/cert.pem", help="TLS cert file (PEM)")
     parser.add_argument("--key", default="../ota_certs/key.pem", help="TLS key file (PEM)")
-    parser.add_argument("--device", required=True, help="Device IP address to contact (websocket)")
     parser.add_argument("--device-port", type=int, default=9000, help="Device websocket port (default 9000)")
     parser.add_argument("--path", default="/motion", help="Websocket path on device (default /motion)")
     parser.add_argument("--url-path", default=None, help="Optional path on server to serve file at (defaults to filename in server root)")

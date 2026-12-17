@@ -68,14 +68,14 @@ def run(stdscr, ws, uri):
 
         if key in (ord("q"), ord("Q")):
             if moving:
-                last_tx, last_rx = send_cmd(ws, {"cmd": "stop"})
+                last_tx, last_rx = send_cmd(ws, {"cmd": "stop", "time_ms": 0})
             break
         elif key == curses.KEY_UP:
             moving = True
             send_forward = True
         elif key == curses.KEY_DOWN:
             moving = False
-            last_tx, last_rx = send_cmd(ws, {"cmd": "stop"})
+            last_tx, last_rx = send_cmd(ws, {"cmd": "stop", "time_ms": 0})
         elif key == curses.KEY_LEFT:
             value = clamp(value - 10, -90, 90)
             if moving:
@@ -95,7 +95,7 @@ def run(stdscr, ws, uri):
 
         if send_forward:
             last_tx, last_rx = send_cmd(
-                ws, {"cmd": "forward", "value": value, "speed": speed}
+                ws, {"cmd": "forward", "value": value, "speed": speed, "time_ms": 0}
             )
 
         draw_ui(stdscr, uri, speed, value, moving, last_tx, last_rx)
@@ -115,7 +115,7 @@ def main():
         curses.wrapper(run, ws, uri)
     finally:
         try:
-            ws.send(json.dumps({"cmd": "stop"}))
+            ws.send(json.dumps({"cmd": "stop", "time_ms": 0}))
         except Exception:
             pass
         ws.close()
