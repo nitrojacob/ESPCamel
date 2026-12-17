@@ -19,7 +19,6 @@
 #include "cJSON.h"
 #include <vector>
 #include "wheel.h"
-#include "ota_update.hpp"
 #include "ws_server.hpp"
 
 static const char *TAG = "rover:motion";
@@ -221,19 +220,6 @@ static void motion_task(void *arg) {
         if (cJSON_IsNumber(jtime)) {
           time_ms = jtime->valueint;
           has_time = true;
-        }
-        // Special case: ota command expects a 'url' string in the JSON payload.
-        if (strcasecmp(cmd_buf, "ota") == 0) {
-          cJSON *jurl = cJSON_GetObjectItemCaseSensitive(json, "url");
-          if (cJSON_IsString(jurl) && (jurl->valuestring != nullptr)) {
-            std::string url(jurl->valuestring);
-            logger.info("Starting OTA from URL: {}", url);
-            if (!ota_start_from_url(url.c_str())) {
-              logger.error("Failed to start OTA task");
-            }
-          } else {
-            logger.warn("OTA command missing 'url' string field");
-          }
         }
         if (has_cmd) {
           logger.info("Motion message received: {} val={}({}) speed={}({}) time_ms={}({})",

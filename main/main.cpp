@@ -6,6 +6,7 @@
 
 #include "camera.hpp"
 #include "motion.hpp"
+#include "ota_update.hpp"
 #include "stats.hpp"
 #include "wifi_conn.hpp"
 
@@ -18,6 +19,7 @@ extern "C" void app_main(void) {
   motion::motion_init();
   std::string ip_address = comm::wifi_connect();
 
+  comm::start_ota_service();
   camera_init(ip_address);
   stats::start_stat_service();
 

@@ -1,45 +1,36 @@
 #!/usr/bin/env python3
 """
-Simple OTA helper script for local testing.
+Simple OTA helper script for ESPCamel.
 
 - Serves a firmware file over HTTPS (SimpleHTTPRequestHandler + ssl).
-- Sends a websocket JSON command to the device /motion endpoint to trigger OTA:
+- Connects to the device /ota websocket endpoint, sends:
   {"cmd":"ota","url":"https://<server-host>:<port>/<firmware-filename>"}
-
-Notes:
-- The ESP code uses esp_https_ota which validates the server certificate by default.
-  If you use a self-signed cert you'll need to either add the cert to the device
-  trust store or pass the cert PEM to the device OTA code. For quick testing you
-  can generate a self-signed cert (this script can do that for you) and then
-  adjust the device code to use the cert (pass .cert_pem string to
-  esp_http_client_config_t) so esp_https_ota trusts it.
+- Waits for HTTPS transfer completion and device OTA status ("success"/"failed").
 
 Dependencies:
   pip install websocket-client
 
 Usage example:
-  python3 ota.py 192.168.1.42 build/ESPCamel.bin \
-    --serve-host 0.0.0.0 --serve-port 8443 \
-    --cert ota_certs/cert.pem --key ota_certs/key.pem \
-    --device-port 9000
+  python3 tools/ota.py 192.168.1.42 build/ESPCamel.bin
 
 The script will:
-- Create the cert/key if not provided and openssl is available (self-signed)
-- Start an HTTPS server serving the file's directory
-- Send the websocket OTA JSON to ws://<device>:<port>/motion
+- Use ota_certs/cert.pem and ota_certs/key.pem by default (or generate if missing)
+- Start an HTTPS server serving the firmware file's directory
+- Send the OTA JSON command to ws://<device>:<port>/ota and report completion
 """
 
 import argparse
+import functools
 import http.server
 import json
 import os
-import ssl
+import shutil
 import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
-from urllib.parse import urljoin
 
 try:
     import websocket
@@ -47,12 +38,18 @@ except Exception:
     print("Missing dependency 'websocket-client'. Install with: pip install websocket-client")
     sys.exit(1)
 
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_CERT = os.path.join(REPO_ROOT, "ota_certs", "cert.pem")
+DEFAULT_KEY = os.path.join(REPO_ROOT, "ota_certs", "key.pem")
+
 
 def gen_self_signed(certfile: str, keyfile: str, subj: str = "/CN=localhost") -> bool:
     """Generate a self-signed certificate using openssl if available."""
     if not shutil.which("openssl"):
         print("openssl not found in PATH; cannot generate self-signed cert")
         return False
+    os.makedirs(os.path.dirname(os.path.abspath(certfile)), exist_ok=True)
+    os.makedirs(os.path.dirname(os.path.abspath(keyfile)), exist_ok=True)
     cmd = [
         "openssl",
         "req",
@@ -76,23 +73,46 @@ def gen_self_signed(certfile: str, keyfile: str, subj: str = "/CN=localhost") ->
         return False
 
 
-class QuietHandler(http.server.SimpleHTTPRequestHandler):
+class ReusableHTTPServer(http.server.HTTPServer):
+    allow_reuse_address = True
+
+
+class OtaHttpHandler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *args, directory=None, on_transfer_complete=None, **kwargs):
+        self._on_transfer_complete = on_transfer_complete
+        super().__init__(*args, directory=directory, **kwargs)
+
     def log_message(self, format, *args):
         pass
 
+    def copyfile(self, source, outputfile):
+        super().copyfile(source, outputfile)
+        outputfile.flush()
+        if self._on_transfer_complete:
+            self._on_transfer_complete(self.path)
 
-def start_https_server(directory: str, host: str, port: int, certfile: str, keyfile: str):
-    # ensure cert/key are absolute paths so changing cwd doesn't break loading
+
+def start_https_server(
+    directory: str,
+    host: str,
+    port: int,
+    certfile: str,
+    keyfile: str,
+    on_transfer_complete=None,
+):
     certfile = os.path.abspath(certfile)
     keyfile = os.path.abspath(keyfile)
+    directory = os.path.abspath(directory)
 
-    handler = QuietHandler
-    httpd = http.server.HTTPServer((host, port), handler)
+    handler = functools.partial(
+        OtaHttpHandler,
+        directory=directory,
+        on_transfer_complete=on_transfer_complete,
+    )
+    httpd = ReusableHTTPServer((host, port), handler)
 
     context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-    # avoid deprecated options; default context is fine for TLSv1.2+
     context.load_cert_chain(certfile=certfile, keyfile=keyfile)
-
     httpd.socket = context.wrap_socket(httpd.socket, server_side=True)
 
     thread = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -100,7 +120,24 @@ def start_https_server(directory: str, host: str, port: int, certfile: str, keyf
     return httpd, thread
 
 
-def send_ws_ota_command(device_host: str, device_port: int, firmware_url: str, path: str = "/motion"):
+def parse_status_msg(raw: str):
+    try:
+        data = json.loads(raw)
+        if isinstance(data, dict):
+            return data.get("status"), data.get("message", ""), data.get("err")
+    except Exception:
+        pass
+    return None, raw, None
+
+
+def run_ws_ota(
+    device_host: str,
+    device_port: int,
+    firmware_url: str,
+    path: str,
+    timeout: int,
+    transfer_done: threading.Event,
+) -> bool:
     ws_url = f"ws://{device_host}:{device_port}{path}"
     print(f"Connecting to device websocket: {ws_url}")
     try:
@@ -114,24 +151,46 @@ def send_ws_ota_command(device_host: str, device_port: int, firmware_url: str, p
     print(f"Sending OTA command: {payload_str}")
     try:
         ws.send(payload_str)
-        # read ack
-        try:
-            resp = ws.recv()
+        deadline = time.monotonic() + timeout
+        ws.settimeout(1.0)
+        while time.monotonic() < deadline:
+            try:
+                resp = ws.recv()
+            except websocket.WebSocketTimeoutException:
+                continue
+            except websocket.WebSocketConnectionClosedException:
+                if transfer_done.is_set():
+                    print("Device closed OTA websocket after firmware transfer (device is likely rebooting).")
+                    return True
+                print("Device closed OTA websocket unexpectedly before completion.")
+                return False
+
+            status, msg, err = parse_status_msg(resp)
             print(f"Device response: {resp}")
-        except websocket._exceptions.WebSocketTimeoutException:
-            print("No immediate response from device (timeout)")
-        ws.close()
-        return True
-    except Exception as e:
-        print(f"Failed to send websocket message: {e}")
+            if status == "success":
+                print(f"OTA completed successfully: {msg}")
+                return True
+            if status in ("failed", "error"):
+                err_suffix = f" (err={err})" if err is not None else ""
+                print(f"OTA failed: {msg}{err_suffix}")
+                return False
+
+        print(f"Timed out after {timeout}s waiting for OTA completion.")
         return False
+    except Exception as e:
+        print(f"WebSocket OTA error: {e}")
+        return False
+    finally:
+        try:
+            ws.close()
+        except Exception:
+            pass
 
 
 def find_local_ip(target_ip: str) -> str:
     """Return the local IP address that would be used to reach target_ip."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
-        # doesn't need to succeed in connecting; it's only to pick an interface
         s.connect((target_ip, 80))
         local_ip = s.getsockname()[0]
     except Exception:
@@ -147,12 +206,13 @@ def main():
     parser.add_argument("file", help="Firmware file to serve (path)")
     parser.add_argument("--serve-host", default="0.0.0.0", help="Host to bind HTTPS server to")
     parser.add_argument("--serve-port", type=int, default=8443, help="HTTPS server port")
-    parser.add_argument("--cert", default="../ota_certs/cert.pem", help="TLS cert file (PEM)")
-    parser.add_argument("--key", default="../ota_certs/key.pem", help="TLS key file (PEM)")
+    parser.add_argument("--cert", default=DEFAULT_CERT, help="TLS cert file (PEM)")
+    parser.add_argument("--key", default=DEFAULT_KEY, help="TLS key file (PEM)")
     parser.add_argument("--device-port", type=int, default=9000, help="Device websocket port (default 9000)")
-    parser.add_argument("--path", default="/motion", help="Websocket path on device (default /motion)")
+    parser.add_argument("--path", default="/ota", help="Websocket path on device (default /ota)")
     parser.add_argument("--url-path", default=None, help="Optional path on server to serve file at (defaults to filename in server root)")
     parser.add_argument("--wait", type=int, default=1, help="Seconds to wait for server startup before sending OTA command")
+    parser.add_argument("--timeout", type=int, default=120, help="Seconds to wait for OTA completion (default 120)")
 
     args = parser.parse_args()
 
@@ -164,54 +224,39 @@ def main():
     serve_dir = os.path.dirname(firmware_path) or "."
     firmware_name = os.path.basename(firmware_path)
 
-    # ensure cert/key exist
-    certfile = args.cert
-    keyfile = args.key
+    certfile = os.path.abspath(args.cert)
+    keyfile = os.path.abspath(args.key)
 
     if not os.path.isfile(certfile) or not os.path.isfile(keyfile):
         print(f"Cert or key not found (cert={certfile}, key={keyfile}).")
         do_gen = input("Generate a self-signed cert/key using openssl now? [y/N]: ")
         if do_gen.lower() == "y":
-            import shutil
-
-            if shutil.which("openssl"):
-                subj = input("Certificate subject (default '/CN=localhost'): ") or "/CN=localhost"
-                cmd = [
-                    "openssl",
-                    "req",
-                    "-x509",
-                    "-nodes",
-                    "-newkey",
-                    "rsa:2048",
-                    "-keyout",
-                    keyfile,
-                    "-out",
-                    certfile,
-                    "-days",
-                    "365",
-                    "-subj",
-                    subj,
-                ]
-                try:
-                    subprocess.check_call(cmd)
-                    print(f"Generated cert {certfile} and key {keyfile}")
-                except subprocess.CalledProcessError as e:
-                    print("Failed to generate cert: ", e)
-                    sys.exit(1)
-            else:
-                print("openssl not found in PATH; please provide cert and key or install openssl")
+            subj = input("Certificate subject (default '/CN=localhost'): ") or "/CN=localhost"
+            if not gen_self_signed(certfile, keyfile, subj=subj):
                 sys.exit(1)
+            print(f"Generated cert {certfile} and key {keyfile}")
         else:
             print("Aborting. Provide TLS cert/key or allow script to generate one.")
             sys.exit(1)
 
-    # start HTTPS server
-    print(f"Serving {firmware_name} from {serve_dir} on https://{args.serve_host}:{args.serve_port}/")
-    httpd, thread = start_https_server(serve_dir, args.serve_host, args.serve_port, certfile, keyfile)
+    transfer_done = threading.Event()
 
-    # compute a reachable URL for the device: find local IP used to reach device
+    def on_transfer_complete(req_path: str):
+        if not transfer_done.is_set():
+            transfer_done.set()
+            print(f"Firmware transfer completed ({req_path}); waiting for device flash/verify...")
+
+    print(f"Serving {firmware_name} from {serve_dir} on https://{args.serve_host}:{args.serve_port}/")
+    httpd, _ = start_https_server(
+        serve_dir,
+        args.serve_host,
+        args.serve_port,
+        certfile,
+        keyfile,
+        on_transfer_complete=on_transfer_complete,
+    )
+
     local_ip = find_local_ip(args.device)
-    # If server bound to 0.0.0.0, use local_ip for URL, otherwise use the serve-host
     host_for_url = local_ip if args.serve_host == "0.0.0.0" else args.serve_host
 
     if args.url_path:
@@ -224,19 +269,24 @@ def main():
     print(f"Waiting {args.wait}s for server to start...")
     time.sleep(args.wait)
 
-    # send websocket OTA command
-    ok = send_ws_ota_command(args.device, args.device_port, firmware_url, path=args.path)
-    if not ok:
-        print("Failed to send OTA command. Server will keep running; press Ctrl+C to stop.")
-    else:
-        print("OTA command sent. Server will keep running until killed so device can fetch the firmware.")
-
+    ok = False
     try:
-        while True:
-            time.sleep(1)
+        ok = run_ws_ota(
+            args.device,
+            args.device_port,
+            firmware_url,
+            path=args.path,
+            timeout=args.timeout,
+            transfer_done=transfer_done,
+        )
     except KeyboardInterrupt:
+        print("\nInterrupted by user.")
+    finally:
         print("Shutting down HTTPS server...")
         httpd.shutdown()
+        httpd.server_close()
+
+    sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":

@@ -2,3 +2,4 @@ dependencies:
   espp/wifi: '*'
   espp/logger: '*'
   espp/nvs: '*'
+  espressif/cjson: '*'
