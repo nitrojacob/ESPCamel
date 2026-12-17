@@ -1,6 +1,7 @@
 #include "ota_update.hpp"
 
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -10,6 +11,7 @@
 
 #include "cJSON.h"
 #include "driver/gpio.h"
+#include "esp_app_desc.h"
 #include "esp_err.h"
 #include "esp_http_client.h"
 #include "esp_http_server.h"
@@ -63,6 +65,31 @@ std::string make_status_json(const char *status, const char *message, esp_err_t 
   if (err != ESP_OK) {
     cJSON_AddNumberToObject(root, "err", static_cast<int>(err));
   }
+  char *printed = cJSON_PrintUnformatted(root);
+  std::string out = printed ? printed : "{}";
+  if (printed) {
+    cJSON_free(printed);
+  }
+  cJSON_Delete(root);
+  return out;
+}
+
+std::string make_version_json() {
+  const esp_app_desc_t *desc = esp_app_get_description();
+  cJSON *root = cJSON_CreateObject();
+  cJSON_AddStringToObject(root, "status", "version");
+  cJSON_AddStringToObject(root, "version", desc->version);
+  cJSON_AddStringToObject(root, "project", desc->project_name);
+  cJSON_AddStringToObject(root, "date", desc->date);
+  cJSON_AddStringToObject(root, "time", desc->time);
+  cJSON_AddStringToObject(root, "idf_ver", desc->idf_ver);
+
+  char sha_hex[17] = {};
+  for (size_t i = 0; i < 8; ++i) {
+    std::snprintf(&sha_hex[i * 2], 3, "%02x", desc->app_elf_sha256[i]);
+  }
+  cJSON_AddStringToObject(root, "sha256", sha_hex);
+
   char *printed = cJSON_PrintUnformatted(root);
   std::string out = printed ? printed : "{}";
   if (printed) {
@@ -145,7 +172,9 @@ bool start_ota_from_url(const std::string &url) {
 esp_err_t ota_ws_handler(httpd_req_t *req) {
   if (req->method == HTTP_GET) {
     int fd = httpd_req_to_sockfd(req);
-    s_client_fd.store(fd, std::memory_order_release);
+    if (!s_ota_running.load(std::memory_order_acquire)) {
+      s_client_fd.store(fd, std::memory_order_release);
+    }
     ESP_LOGI(TAG, "OTA WebSocket client connected (fd=%d)", fd);
     return ESP_OK;
   }
@@ -173,8 +202,6 @@ esp_err_t ota_ws_handler(httpd_req_t *req) {
     return ret;
   }
 
-  s_client_fd.store(httpd_req_to_sockfd(req), std::memory_order_release);
-
   cJSON *json = cJSON_ParseWithLength(reinterpret_cast<const char *>(buf.data()), ws_pkt.len);
   if (!json) {
     send_sync_ws_text(req, make_status_json("error", "Invalid JSON payload", ESP_ERR_INVALID_ARG));
@@ -182,10 +209,18 @@ esp_err_t ota_ws_handler(httpd_req_t *req) {
   }
 
   cJSON *jcmd = cJSON_GetObjectItemCaseSensitive(json, "cmd");
-  if (cJSON_IsString(jcmd) && jcmd->valuestring && strcasecmp(jcmd->valuestring, "ota") != 0) {
-    cJSON_Delete(json);
-    send_sync_ws_text(req, make_status_json("error", "Unsupported command", ESP_ERR_NOT_SUPPORTED));
-    return ESP_OK;
+  if (cJSON_IsString(jcmd) && jcmd->valuestring) {
+    if (strcasecmp(jcmd->valuestring, "version") == 0 ||
+        strcasecmp(jcmd->valuestring, "get_version") == 0) {
+      cJSON_Delete(json);
+      send_sync_ws_text(req, make_version_json());
+      return ESP_OK;
+    }
+    if (strcasecmp(jcmd->valuestring, "ota") != 0) {
+      cJSON_Delete(json);
+      send_sync_ws_text(req, make_status_json("error", "Unsupported command", ESP_ERR_NOT_SUPPORTED));
+      return ESP_OK;
+    }
   }
 
   cJSON *jurl = cJSON_GetObjectItemCaseSensitive(json, "url");
@@ -202,6 +237,8 @@ esp_err_t ota_ws_handler(httpd_req_t *req) {
     send_sync_ws_text(req, make_status_json("error", "OTA already in progress", ESP_ERR_INVALID_STATE));
     return ESP_OK;
   }
+
+  s_client_fd.store(httpd_req_to_sockfd(req), std::memory_order_release);
 
   if (!start_ota_from_url(url)) {
     s_ota_running.store(false, std::memory_order_release);

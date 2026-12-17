@@ -38,7 +38,13 @@ except Exception:
     print("Missing dependency 'websocket-client'. Install with: pip install websocket-client")
     sys.exit(1)
 
-REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, SCRIPT_DIR)
+
+from read_version import fetch_version, format_version
+
+REPO_ROOT = os.path.dirname(SCRIPT_DIR)
 DEFAULT_CERT = os.path.join(REPO_ROOT, "ota_certs", "cert.pem")
 DEFAULT_KEY = os.path.join(REPO_ROOT, "ota_certs", "key.pem")
 
@@ -200,6 +206,24 @@ def find_local_ip(target_ip: str) -> str:
     return local_ip
 
 
+def wait_for_version(
+    device_host: str,
+    device_port: int,
+    path: str,
+    timeout: int,
+    initial_delay: float = 2.0,
+) -> dict | None:
+    """Poll the /ota WebSocket after reboot until firmware version responds or timeout expires."""
+    time.sleep(initial_delay)
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            return fetch_version(device_host, device_port, path=path, timeout=2.0)
+        except Exception:
+            time.sleep(1.0)
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(description="Serve firmware over HTTPS and trigger OTA via websocket")
     parser.add_argument("device", help="Device IP address to contact (websocket)")
@@ -213,6 +237,7 @@ def main():
     parser.add_argument("--url-path", default=None, help="Optional path on server to serve file at (defaults to filename in server root)")
     parser.add_argument("--wait", type=int, default=1, help="Seconds to wait for server startup before sending OTA command")
     parser.add_argument("--timeout", type=int, default=120, help="Seconds to wait for OTA completion (default 120)")
+    parser.add_argument("--reboot-timeout", type=int, default=45, help="Seconds to wait for post-OTA reboot version check (default 45)")
 
     args = parser.parse_args()
 
@@ -238,6 +263,13 @@ def main():
         else:
             print("Aborting. Provide TLS cert/key or allow script to generate one.")
             sys.exit(1)
+
+    try:
+        before_info = fetch_version(args.device, args.device_port, path=args.path, timeout=5.0)
+        print(f"Version before OTA: {format_version(before_info)}")
+    except Exception as e:
+        before_info = None
+        print(f"Version before OTA: unavailable ({e})")
 
     transfer_done = threading.Event()
 
@@ -285,6 +317,19 @@ def main():
         print("Shutting down HTTPS server...")
         httpd.shutdown()
         httpd.server_close()
+
+    if ok:
+        print(f"Waiting up to {args.reboot_timeout}s for device reboot to read updated version...")
+        after_info = wait_for_version(
+            args.device,
+            args.device_port,
+            path=args.path,
+            timeout=args.reboot_timeout,
+        )
+        if after_info is not None:
+            print(f"Version after OTA:  {format_version(after_info)}")
+        else:
+            print("Version after OTA:  unavailable (timed out waiting for device reboot)")
 
     sys.exit(0 if ok else 1)
 
